@@ -10,8 +10,11 @@ import logging
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+
+from database import DatabaseManager
 
 
 def cvss_base_score(vector: str):
@@ -104,6 +107,11 @@ class DependencyScanner:
 
     def __init__(self):
         logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+        # Local cache (reuses the shared omniscan.db, osv_cache table) so repeat
+        # dependency scans don't re-hit OSV.dev for packages already checked.
+        self.db = DatabaseManager()
+        # Concurrency budget for OSV lookups.
+        self.max_workers = 8
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -331,29 +339,63 @@ class DependencyScanner:
     # OSV API
     # ------------------------------------------------------------------ #
     def _query_osv(self, packages: list) -> dict:
-        """Queries OSV.dev per package, returning a vuln map keyed by
-        "ecosystem:name@version". The single query endpoint returns full vuln
-        details (the batch endpoint only returns IDs)."""
+        """Queries OSV.dev per package, using a local cache + concurrency.
+
+        Returns a vuln map keyed by "ecosystem:name@version". Cache hits skip
+        the network entirely; misses are fetched concurrently and stored. The
+        single-query endpoint is used (rather than the batch endpoint) because
+        it returns full vulnerability details in one call, which is what the
+        report needs.
+        """
         results = {}
+        to_query = []
+
+        # Cache pass: resolve everything we've already fetched recently.
         for pkg in packages:
             key = f"{pkg['ecosystem']}:{pkg['name']}@{pkg['version']}"
-            query = {
-                "package": {"name": pkg["name"], "ecosystem": pkg["ecosystem"]},
-                "version": pkg["version"],
-            }
-            try:
-                response = requests.post(self.OSV_QUERY_URL, json=query, timeout=20)
-                if response.status_code != 200:
-                    logging.warning(f"[!] OSV returned status {response.status_code} for {key}")
-                    results[key] = []
-                    continue
-                data = response.json()
-                vulns = data.get("vulns", []) or []
-                results[key] = [self._parse_vuln(v) for v in vulns]
-            except requests.exceptions.RequestException as exc:
-                logging.error(f"[!] OSV network error for {key}: {exc}")
-                results[key] = []
+            cached = self.db.get_cached_osv(key)
+            if cached is not None:
+                results[key] = cached
+            else:
+                to_query.append((key, pkg))
+
+        # Network pass: fetch cache misses concurrently.
+        if to_query:
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                future_map = {
+                    pool.submit(self._query_osv_one, pkg): key
+                    for key, pkg in to_query
+                }
+                for future in as_completed(future_map):
+                    key = future_map[future]
+                    try:
+                        vulns = future.result()
+                    except Exception as exc:  # defensive: a worker should never raise
+                        logging.error(f"[!] OSV error for {key}: {exc}")
+                        vulns = []
+                    results[key] = vulns
+                    self.db.save_osv_cache(key, vulns)
+
         return results
+
+    def _query_osv_one(self, pkg: dict) -> list:
+        """Queries a single package against OSV.dev and parses its vulns."""
+        key = f"{pkg['ecosystem']}:{pkg['name']}@{pkg['version']}"
+        query = {
+            "package": {"name": pkg["name"], "ecosystem": pkg["ecosystem"]},
+            "version": pkg["version"],
+        }
+        try:
+            response = requests.post(self.OSV_QUERY_URL, json=query, timeout=20)
+            if response.status_code != 200:
+                logging.warning(f"[!] OSV returned status {response.status_code} for {key}")
+                return []
+            data = response.json()
+            vulns = data.get("vulns", []) or []
+            return [self._parse_vuln(v) for v in vulns]
+        except requests.exceptions.RequestException as exc:
+            logging.error(f"[!] OSV network error for {key}: {exc}")
+            return []
 
     @staticmethod
     def _parse_vuln(vuln: dict) -> dict:

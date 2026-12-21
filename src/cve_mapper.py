@@ -1,6 +1,7 @@
 import requests
 import json
 import logging
+import re
 from database import DatabaseManager
 
 class CVEMapper:
@@ -18,51 +19,90 @@ class CVEMapper:
         """Defensively pull CVSS score/severity/vector from an NVD-style record.
 
         CIRCL's Vulnerability-Lookup API nests metrics in several possible
-        shapes depending on the schema version, so we probe multiple containers
-        and prefer the newest CVSS version available.
+        shapes depending on the source and schema version. Handles:
+          1. NVD 5.x nested: containers.*.metrics -> [{"cvssV4_0"|"cvssV3_1"|...: {...}}]
+          2. NVD/FKIE 1.x flat: metrics -> {"cvssMetricV31"|"cvssMetricV30"|...: [{cvssData: {...}, type: "Primary"}]}
+          3. Legacy top-level baseMetricV3/baseMetricV2
+        Prefers the newest CVSS version, and the "Primary" vector on ties.
         """
         cvss = {"cvss_score": None, "severity": None, "cvss_vector": None}
 
         if not isinstance(cve_record, dict):
             return cvss
 
+        # Candidate tuples: (version_priority, secondary_penalty, score, severity, vector)
+        candidates = []
+
+        def _add_leaf(leaf, is_primary):
+            if not isinstance(leaf, dict):
+                return
+            cvss_data = leaf.get("cvssData")
+            src = cvss_data if isinstance(cvss_data, dict) else leaf
+            score = src.get("baseScore") or src.get("score")
+            severity = src.get("baseSeverity") or src.get("severity")
+            vector = src.get("vectorString") or src.get("vector")
+            if score is None and severity is None:
+                return
+            version = str(src.get("version") or leaf.get("version") or "")
+            if version.startswith("4"):
+                prio = 0
+            elif version.startswith("3.1"):
+                prio = 1
+            elif version.startswith("3"):
+                prio = 2
+            elif version.startswith("2"):
+                prio = 3
+            else:
+                prio = 9
+            # is_primary=True sorts first (0) among equal priorities.
+            candidates.append((prio, 0 if is_primary else 1, score, severity, vector))
+
+        def _add_nested_metric(metric):
+            for key in ("cvssV4_0", "cvssV3_1", "cvssV3_0", "cvssV2_0"):
+                inner = metric.get(key)
+                if isinstance(inner, dict):
+                    _add_leaf(inner, True)
+
+        # 5.x: containers.*.metrics lists.
         containers_obj = cve_record.get("containers", {})
-        if not isinstance(containers_obj, dict):
-            containers_obj = {}
-        cna = containers_obj.get("cna", {})
-        if not isinstance(cna, dict):
-            cna = {}
-        cve_obj = cve_record.get("cve", {})
+        if isinstance(containers_obj, dict):
+            for container in containers_obj.values():
+                if not isinstance(container, dict):
+                    continue
+                metrics = container.get("metrics", [])
+                if isinstance(metrics, list):
+                    for m in metrics:
+                        if isinstance(m, dict):
+                            _add_nested_metric(m)
 
-        metric_objects = []
-        for container in (containers_obj, cna, cve_obj, cve_record):
-            if not isinstance(container, dict):
-                continue
-            metrics = container.get("metrics", [])
-            if isinstance(metrics, list):
-                for m in metrics:
+        # 1.x / FKIE: top-level metrics dict keyed by "cvssMetricV*".
+        metrics = cve_record.get("metrics", {})
+        if isinstance(metrics, dict):
+            for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+                value = metrics.get(key)
+                items = (
+                    value if isinstance(value, list)
+                    else [value] if isinstance(value, dict)
+                    else []
+                )
+                for m in items:
                     if isinstance(m, dict):
-                        metric_objects.append(m)
-            # Legacy NVD 1.x shape: baseMetricV3/baseMetricV2 -> cvssV3/cvssV2
-            for legacy in ("baseMetricV3", "baseMetricV2"):
-                legacy_obj = container.get(legacy)
-                if isinstance(legacy_obj, dict):
-                    inner = legacy_obj.get("cvssV3") or legacy_obj.get("cvssV2")
-                    if isinstance(inner, dict):
-                        metric_objects.append(inner)
+                        _add_leaf(m, is_primary=(m.get("type") == "Primary"))
 
-        for key in ("cvssV4_0", "cvssV3_1", "cvssV3_0", "cvssV2_0"):
-            for m in metric_objects:
-                metric = m.get(key)
-                if isinstance(metric, dict):
-                    score = metric.get("baseScore") or metric.get("score")
-                    severity = metric.get("baseSeverity") or metric.get("severity")
-                    vector = metric.get("vectorString") or metric.get("vector")
-                    if score is not None or severity is not None:
-                        cvss["cvss_score"] = score
-                        cvss["severity"] = severity
-                        cvss["cvss_vector"] = vector
-                        return cvss
+        # Legacy NVD 1.x top-level baseMetricV3/baseMetricV2.
+        for legacy, inner_key in (("baseMetricV3", "cvssV3"), ("baseMetricV2", "cvssV2")):
+            legacy_obj = cve_record.get(legacy)
+            if isinstance(legacy_obj, dict):
+                inner = legacy_obj.get(inner_key)
+                if isinstance(inner, dict):
+                    _add_leaf(inner, True)
+
+        if candidates:
+            best = min(candidates, key=lambda c: (c[0], c[1]))
+            cvss["cvss_score"] = best[2]
+            cvss["severity"] = best[3]
+            cvss["cvss_vector"] = best[4]
+            return cvss
 
         # Last-resort top-level fields some feeds expose directly.
         cvss["severity"] = cve_record.get("severity") or cve_record.get("baseSeverity")
@@ -76,7 +116,7 @@ class CVEMapper:
 
     def _query_cve_api(self, vendor_product: str) -> list:
         """Hits the external API or pulls from the local DB cache to fetch CVEs."""
-        
+
         cached_data = self.db.get_cached_cve(vendor_product)
         if cached_data:
             logging.info(f"Database cache hit for {vendor_product}. Skipping API call.")
@@ -85,66 +125,148 @@ class CVEMapper:
         try:
             logging.info(f"[*] Reaching out to CIRCL API for: {vendor_product}")
             response = requests.get(f"{self.api_base_url}{vendor_product}", timeout=15)
-            
-            if response.status_code == 200:
-                data = response.json()
-                cves = []
-                
-                if isinstance(data, dict):
-                    # --- NEW: CIRCL's NVD 5.2 JSON Standard Parsing ---
-                    if "results" in data and isinstance(data["results"], dict) and "nvd" in data["results"]:
-                        for entry in data["results"]["nvd"]:
-                            # Each entry is a list: ['cve-202x-xxxx', {metadata}]
-                            if isinstance(entry, list) and len(entry) >= 2:
-                                cve_id = str(entry[0]).upper()
-                                cve_record = entry[1]
-                                
-                                # Extract description deeply nested in the NVD 5.2 container schema
-                                summary = "Details available in NVD database."
-                                try:
-                                    descriptions = cve_record.get("containers", {}).get("cna", {}).get("descriptions", [])
-                                    if descriptions and isinstance(descriptions, list):
-                                        summary = descriptions[0].get("value", summary)
-                                except Exception:
-                                    pass
-                                
-                                cve_entry = {"id": cve_id, "summary": summary}
-                                cve_entry.update(self._extract_cvss(cve_record))
-                                cves.append(cve_entry)
 
-                    # --- FALLBACK: Aggressive Fuzzy Parsing ---
-                    elif not cves:
-                        items = []
-                        for key in ["data", "results", "vulnerabilities", "items", "vulns", "cves", "entries"]:
-                            if key in data and isinstance(data[key], list):
-                                items.extend(data[key])
-                        if not items:
-                            items = [v for k, v in data.items() if isinstance(v, dict)]
-                            
-                        for item in items:
-                            cve_id = item.get("id") or item.get("cve_id") or item.get("CVE") or item.get("name")
-                            summary = item.get("summary") or item.get("description") or "No description provided."
-                            if cve_id:
-                                cve_entry = {"id": cve_id, "summary": summary}
-                                cve_entry.update(self._extract_cvss(item))
-                                cves.append(cve_entry)
-                
-                # --- VERIFICATION & CACHING ---
-                if cves:
-                    logging.info(f"[+] Successfully extracted {len(cves)} CVEs for {vendor_product}.")
-                    self.db.save_cve_cache(vendor_product, cves)
-                else:
-                    logging.warning(f"[-] 200 OK, but NO CVEs parsed for {vendor_product}.")
-                    logging.warning(f"[-] RAW JSON SNIPPET: {json.dumps(data)[:300]}")
-                    
-                return cves
-            else:
+            if response.status_code != 200:
                 logging.warning(f"[!] API returned status {response.status_code} for {vendor_product}")
                 return []
-                
+
+            data = response.json()
+            cves = self._parse_circl_response(data)
+
+            if cves:
+                logging.info(f"[+] Successfully extracted {len(cves)} CVEs for {vendor_product}.")
+                self.db.save_cve_cache(vendor_product, cves)
+            else:
+                logging.warning(f"[-] 200 OK, but NO CVEs parsed for {vendor_product}.")
+                logging.warning(f"[-] RAW JSON SNIPPET: {json.dumps(data)[:300]}")
+
+            return cves
+
         except requests.exceptions.RequestException as e:
             logging.error(f"[!] Network error querying CVE API: {e}")
             return []
+
+    def _parse_circl_response(self, data) -> list:
+        """Aggregate CVEs from every CIRCL source and dedupe by CVE ID.
+
+        The current Vulnerability-Lookup API returns:
+            {"results": {"fkie_nvd": [...], "nvd": [...], "cvelistv5": [...]}}
+        where each source uses a different entry shape:
+            - fkie_nvd:  ['fkie_cve-...', {flat NVD 1.x record}]
+            - nvd:       ['cve-...', {NVD 5.2 CVE_RECORD}]
+            - cvelistv5: ['cve-...', {NVD 5.x CVE_RECORD}]
+        Duplicates across sources are merged, keeping the richer CVSS metadata.
+        Falls back to a fuzzy parser if the API changes shape again.
+        """
+        cves_by_id = {}
+
+        results = data.get("results") if isinstance(data, dict) else None
+        if isinstance(results, dict):
+            for source, entries in results.items():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    record = None
+                    fallback_id = None
+                    if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], dict):
+                        record = entry[1]
+                        fallback_id = entry[0]
+                    elif isinstance(entry, dict):
+                        record = entry
+                    if record is None:
+                        continue
+
+                    cve_id, summary = self._extract_cve_fields(record, fallback_id)
+                    if not cve_id:
+                        continue
+
+                    cvss = self._extract_cvss(record)
+                    existing = cves_by_id.get(cve_id)
+                    if existing is None:
+                        cves_by_id[cve_id] = {"id": cve_id, "summary": summary, **cvss}
+                    else:
+                        # Merge richer metadata from a duplicate source.
+                        for k, v in cvss.items():
+                            if existing.get(k) is None and v is not None:
+                                existing[k] = v
+                        if existing.get("summary") == "Details available in NVD database." and summary != existing["summary"]:
+                            existing["summary"] = summary
+
+        if cves_by_id:
+            return list(cves_by_id.values())
+
+        # ---- Fallback: aggressive fuzzy parsing (legacy CIRCL shapes) ----
+        items = []
+        if isinstance(data, dict):
+            for key in ["data", "vulnerabilities", "items", "vulns", "cves", "entries"]:
+                if key in data and isinstance(data[key], list):
+                    items.extend(data[key])
+        for item in items:
+            if isinstance(item, dict):
+                cve_id = item.get("id") or item.get("cve_id") or item.get("CVE") or item.get("name")
+                summary = item.get("summary") or item.get("description") or "No description provided."
+                if cve_id:
+                    entry = {"id": str(cve_id).upper(), "summary": summary}
+                    entry.update(self._extract_cvss(item))
+                    cves_by_id[entry["id"]] = entry
+        return list(cves_by_id.values())
+
+    @staticmethod
+    def _extract_cve_fields(record: dict, fallback_id) -> tuple:
+        """Return (cve_id, summary) from an NVD record across schema versions."""
+        meta = record.get("cveMetadata")
+        meta_id = meta.get("cveId") if isinstance(meta, dict) else None
+        raw_id = record.get("id") or meta_id or fallback_id
+
+        cve_id = None
+        if isinstance(raw_id, str):
+            m = re.search(r"CVE-\d{4}-\d{4,}", raw_id.upper())
+            if m:
+                cve_id = m.group(0)
+
+        summary = None
+        # 5.x nested: containers.<name>.descriptions[].value
+        containers = record.get("containers", {})
+        if isinstance(containers, dict):
+            for container in containers.values():
+                if not isinstance(container, dict):
+                    continue
+                for desc in container.get("descriptions", []) or []:
+                    if isinstance(desc, dict) and desc.get("value"):
+                        summary = desc["value"]
+                        break
+                if summary:
+                    break
+        # 1.x flat: descriptions[].value
+        if not summary:
+            for desc in record.get("descriptions", []) or []:
+                if isinstance(desc, dict) and desc.get("value"):
+                    summary = desc["value"]
+                    break
+
+        return cve_id, summary or "Details available in NVD database."
+
+    @staticmethod
+    def _cpe_to_vendor_product(cpe: str):
+        """Convert a CPE URI to a 'vendor/product' lookup string for CIRCL.
+
+        Handles both CPE 2.2 URIs (cpe:/a:vendor:product:...) and CPE 2.3
+        formatted strings (cpe:2.3:a:vendor:product:...). Returns None when the
+        input is malformed or has wildcard vendor/product components.
+        """
+        if not isinstance(cpe, str) or not cpe:
+            return None
+        parts = cpe.split(':')
+        vendor = product = None
+        # 2.2: ['cpe', '/a', vendor, product, ...]  (part[1] is '/a', '/o', '/h')
+        if len(parts) >= 4 and parts[0] == 'cpe' and parts[1].startswith('/'):
+            vendor, product = parts[2], parts[3]
+        # 2.3: ['cpe', '2.3', part, vendor, product, ...]
+        elif len(parts) >= 5 and parts[0] == 'cpe' and parts[1] == '2.3':
+            vendor, product = parts[3], parts[4]
+        if not vendor or not product or vendor in ('*', '-') or product in ('*', '-'):
+            return None
+        return f"{vendor}/{product}"
 
     def enrich_scan_results(self, parsed_scan_data: dict) -> dict:
         """
@@ -176,22 +298,21 @@ class CVEMapper:
                 
                 product = port_info.get("product", "")
                 version = port_info.get("version", "")
-                cpe = port_info.get("cpe", "") # <-- Extract the official CPE if Nmap found it
+                cpe = port_info.get("cpe", "")  # Official CPE string(s) from Nmap
 
-                # Safety check: Sometimes Nmap returns CPE as a list instead of a string
+                # Nmap may return CPE as a list, or a space-separated string of
+                # several CPE URIs. Normalize to a single token.
                 if isinstance(cpe, list) and len(cpe) > 0:
                     cpe = cpe[0]
+                if isinstance(cpe, str):
+                    cpe = cpe.split()[0] if cpe.split() else ""
 
                 # Layer 1: If Nmap provided a strict CPE (e.g., cpe:/a:apache:http_server:2.4.49)
-                if cpe and isinstance(cpe, str):
-                    # Strip the 'cpe:/x:' prefix to get the clean search string for CIRCL
-                    clean_cpe = cpe.split(':')
-                    if len(clean_cpe) >= 4:
-                        # Extract vendor and product (e.g., apache/http_server)
-                        search_query = f"{clean_cpe[2]}/{clean_cpe[3]}"
-                        logging.info(f"[*] CPE Match Found! Querying API for: {search_query} {version}")
-                        port_info["vulnerabilities"] = self._query_cve_api(search_query)
-                        continue # Skip to the next port if we got a CPE hit
+                search_query = self._cpe_to_vendor_product(cpe)
+                if search_query:
+                    logging.info(f"[*] CPE Match Found! Querying API for: {search_query} {version}")
+                    port_info["vulnerabilities"] = self._query_cve_api(search_query)
+                    continue  # Skip to the next port if we got a CPE hit
 
                 # Layer 2: If no CPE exists, fall back to our translation dictionary
                 if product and product.lower() not in ["", "unknown"]:

@@ -136,7 +136,7 @@ python -m venv venv
 ### 3. Install Python Dependencies
 
 ```bash
-pip install -r requirments.txt
+pip install -r requirements.txt
 ```
 
 ### 4. Configure the DeepSeek API Key
@@ -326,7 +326,7 @@ OmniScan stores everything on your own machine in a small SQLite database (`data
 ```
 ommiscan/
 ├── README.md                  ← This file
-├── requirments.txt            ← Python dependencies
+├── requirements.txt            ← Python dependencies
 ├── .gitignore                 ← Excludes .env, venv, *.db, __pycache__
 ├── .env                       ← Your DeepSeek API key (never committed)
 ├── data/                      ← Local SQLite database
@@ -348,11 +348,11 @@ ommiscan/
 | Package | Version | Purpose |
 |---|---|---|
 | `python-nmap` | 0.7.1 | Python bindings for Nmap |
-| `requests` | 2.32.3 | HTTP client for the CIRCL CVE API |
-| `customtkinter` | 5.2.2 | Modern dark-themed GUI toolkit |
-| `python-dotenv` | 1.0.1 | Load API keys from `.env` file |
-| `openai` | 1.50.0 | DeepSeek API client (OpenAI-compatible SDK) |
-| `httpx` | 0.27.2 | HTTP transport used by the OpenAI SDK (pinned for compatibility) |
+| `requests` | 2.34.2 | HTTP client for the CIRCL CVE API |
+| `customtkinter` | 6.0.0 | Modern dark-themed GUI toolkit |
+| `python-dotenv` | 1.2.2 | Load API keys from `.env` file |
+| `openai` | 2.44.0 | DeepSeek API client (OpenAI-compatible SDK) |
+| `httpx` | 0.28.1 | HTTP transport used by the OpenAI SDK |
 | `fpdf2` | 2.8.7 | PDF report generation |
 
 ---
@@ -392,14 +392,16 @@ Ensure you're in the virtual environment:
 ```bash
 source venv/bin/activate           # Linux/macOS
 .\venv\Scripts\Activate.ps1        # Windows PowerShell
-pip install -r requirments.txt
+pip install -r requirements.txt
 ```
 
 ### `TypeError: Client.__init__() got an unexpected keyword argument 'proxies'`
 
-The `openai` SDK (`1.50.0`) is incompatible with `httpx >= 0.28`. Pin the compatible version:
+This occurs when the `openai` SDK version is mismatched with `httpx` (older `openai 1.x`
+releases are incompatible with `httpx >= 0.28`). Re-sync to the pinned, known-good set:
+
 ```bash
-pip install httpx==0.27.2
+pip install -r requirements.txt
 ```
 
 ### Permission errors when scanning (Linux)

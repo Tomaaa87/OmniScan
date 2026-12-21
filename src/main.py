@@ -91,6 +91,9 @@ class OmniScanGUI(ctk.CTk):
         self.codebase_finding_widgets = []   # deterministic-finding rows for easy clearing
         self.nav_buttons = {}                # key -> navigation header button
 
+        # Scan cancellation + timeout state (Event is reset on each scan start)
+        self.scan_cancel_event = threading.Event()
+
         # Build all three views plus the persistent navigation header
         self._build_nav_header()
         self._build_landing_frame()
@@ -306,8 +309,12 @@ class OmniScanGUI(ctk.CTk):
         )
         self.pn_switch.grid(row=9, column=0, padx=20, pady=(0, 5), sticky="w")
 
+        self.scan_buttons_frame = ctk.CTkFrame(self.sidebar_frame, fg_color="transparent")
+        self.scan_buttons_frame.grid(row=10, column=0, padx=20, pady=10, sticky="ew")
+        self.scan_buttons_frame.grid_columnconfigure((0, 1), weight=1)
+
         self.scan_button = ctk.CTkButton(
-            self.sidebar_frame, 
+            self.scan_buttons_frame, 
             text="Initiate Scan", 
             command=self.start_scan_thread,
             fg_color="#FFFFFF",
@@ -315,7 +322,19 @@ class OmniScanGUI(ctk.CTk):
             hover_color="#CCCCCC",
             font=ctk.CTkFont(weight="bold")
         )
-        self.scan_button.grid(row=10, column=0, padx=20, pady=10, sticky="ew")
+        self.scan_button.grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        self.cancel_button = ctk.CTkButton(
+            self.scan_buttons_frame,
+            text="Cancel",
+            command=self.cancel_scan,
+            fg_color="#8B0000",
+            text_color="#FFFFFF",
+            hover_color="#A52A2A",
+            font=ctk.CTkFont(weight="bold"),
+        )
+        self.cancel_button.grid(row=0, column=1, padx=(4, 0), sticky="ew")
+        self.cancel_button.grid_remove()  # Hidden until a scan is running
 
         # --- Indeterminate Progress Bar (hidden until scan starts) ---
         self.progress_bar = ctk.CTkProgressBar(
@@ -417,6 +436,23 @@ class OmniScanGUI(ctk.CTk):
         )
         self.ttl_entry.insert(0, str(DatabaseManager.DEFAULT_CACHE_TTL_DAYS))
         self.ttl_entry.grid(row=0, column=1, sticky="ew")
+
+        self.timeout_label = ctk.CTkLabel(
+            self.ttl_frame,
+            text="Scan Timeout (s)",
+            text_color="#AAAAAA",
+            font=ctk.CTkFont(size=12),
+        )
+        self.timeout_label.grid(row=1, column=0, padx=(0, 8), pady=(8, 0), sticky="w")
+
+        self.timeout_entry = ctk.CTkEntry(
+            self.ttl_frame,
+            width=70,
+            fg_color="#222222",
+            border_color="#555555",
+        )
+        self.timeout_entry.insert(0, "600")  # 0 = no timeout
+        self.timeout_entry.grid(row=1, column=1, pady=(8, 0), sticky="ew")
         
         # Populate history on launch
         self.refresh_history_dropdown()
@@ -1144,6 +1180,19 @@ class OmniScanGUI(ctk.CTk):
                 else:
                     self.cve_box.insert(ctk.END, "\n")
 
+                # --- NSE script output (parsed by scanner.parse_results) ---
+                nse_outputs = port_info.get("nse_outputs", {})
+                if nse_outputs and isinstance(nse_outputs, dict):
+                    self.cve_box.insert(ctk.END, "      ── NSE Script Output ──\n", "muted")
+                    for script_name, output in nse_outputs.items():
+                        self.cve_box.insert(ctk.END, f"      [{script_name}]\n", "port")
+                        if isinstance(output, list):
+                            output = "\n".join(str(x) for x in output)
+                        elif not isinstance(output, str):
+                            output = str(output)
+                        for line in output.splitlines():
+                            self.cve_box.insert(ctk.END, f"        {line}\n", "muted")
+
                 vulns = port_info.get("vulnerabilities", [])
                 if not vulns:
                     self.cve_box.insert(ctk.END, "      (no CVEs found)\n", "muted")
@@ -1399,15 +1448,20 @@ class OmniScanGUI(ctk.CTk):
         self.progress_bar.stop()
         self.progress_bar.grid_remove()
 
-        # --- 2. Re-enable interactive controls ---
+        # --- 2. Re-enable interactive controls and hide the cancel button ---
         self.scan_button.configure(state="normal", text="Initiate Scan")
         self.auto_scan_button.configure(state="normal")
+        self.cancel_button.configure(state="normal", text="Cancel")
+        self.cancel_button.grid_remove()
 
         # --- 3. Dump all accumulated logs into the terminal box ---
         for line in results.get("logs", []):
             self.log_terminal(line)
 
-        # --- 4. Handle error case ---
+        # --- 4. Handle cancellation and error cases ---
+        if results.get("cancelled"):
+            self.status_label.configure(text="Status: Scan Cancelled")
+            return
         if not results.get("success", False):
             self.status_label.configure(text="Status: Scan Failed")
             return
@@ -1576,7 +1630,9 @@ class OmniScanGUI(ctk.CTk):
         self.status_label.configure(text="Status: Generating PDF...")
         try:
             filepath = self.exporter.generate_pdf(
-                self.current_ip, self.current_report, file_path=file_path
+                self.current_ip, self.current_report,
+                enriched_data=self.current_enriched_data,
+                file_path=file_path,
             )
             self.log_terminal(f"\n[+] SUCCESS: PDF Report saved to -> {filepath}")
             self.status_label.configure(text="Status: PDF Saved")
@@ -1614,6 +1670,22 @@ class OmniScanGUI(ctk.CTk):
         ttl_days = self._apply_ttl_setting()
         self.log_terminal(f"[*] CVE cache TTL set to {ttl_days} day(s).")
 
+        # --- Capture ALL UI state on the main thread before spawning the worker.
+        # Tk variables must never be read from a background thread.
+        scan_options = {
+            "custom_flags": self.custom_flags_var.get().strip(),
+            "profile": self.scan_profile_dropdown.get(),
+            "ports": self.port_entry.get().strip(),
+            "nse_category": self.nse_category_var.get(),
+            "pn": bool(self.pn_switch_var.get()),
+            "red_team": bool(self.mode_switch_var.get()),
+            "timeout": self._read_scan_timeout(),
+        }
+
+        # Reset the cancellation flag and surface the Cancel button.
+        self.scan_cancel_event.clear()
+        self.cancel_button.grid()
+
         # --- Disable all interactive controls during scan ---
         self.scan_button.configure(state="disabled", text="Scanning...")
         self.auto_scan_button.configure(state="disabled")
@@ -1632,13 +1704,41 @@ class OmniScanGUI(ctk.CTk):
         self.progress_bar.start()
 
         # --- Offload the blocking pipeline to a daemon thread ---
-        threading.Thread(target=self._scan_thread_target, args=(target_ip,), daemon=True).start()
+        threading.Thread(
+            target=self._scan_thread_target,
+            args=(target_ip, scan_options),
+            daemon=True,
+        ).start()
 
-    def _scan_thread_target(self, target_ip):
+    def _read_scan_timeout(self) -> int:
+        """Reads and validates the Nmap scan timeout (seconds) from the sidebar.
+
+        0 means no timeout. Invalid or negative input resets the field to 0.
+        """
+        raw = self.timeout_entry.get().strip()
+        try:
+            seconds = int(raw)
+            if seconds < 0:
+                raise ValueError
+        except ValueError:
+            seconds = 0
+            self.timeout_entry.delete(0, ctk.END)
+            self.timeout_entry.insert(0, "0")
+        return seconds
+
+    def cancel_scan(self):
+        """Requests cancellation of the running scan (checked between phases)."""
+        self.scan_cancel_event.set()
+        self.log_terminal("\n[!] Cancellation requested — stopping after the current phase...")
+        self.status_label.configure(text="Status: Cancelling...")
+        self.cancel_button.configure(state="disabled", text="Cancelling...")
+
+    def _scan_thread_target(self, target_ip, scan_options):
         """Runs the FULL pipeline (flag-building → Nmap → CVE → AI) in a background thread.
-        
+
         IMPORTANT: This method MUST NOT touch any tkinter/CustomTkinter widget directly.
-        All UI updates are deferred to _update_ui_with_results() via self.after().
+        All UI state was captured into `scan_options` on the main thread; all UI
+        updates are deferred to _update_ui_with_results() via self.after().
         """
         # --- Accumulators for results (NO UI calls here) ---
         logs = []
@@ -1646,16 +1746,30 @@ class OmniScanGUI(ctk.CTk):
         ai_report = None
         error_msg = None
         raw_scan_result = None
-        red_team = self.mode_switch_var.get()  # Safe: BooleanVar.get() is thread-safe to read
+        cancelled = False
+        red_team = scan_options["red_team"]
 
         def add_log(msg: str):
             logs.append(msg)
+
+        def finish():
+            self.after(0, self._update_ui_with_results, {
+                "success": error_msg is None and not cancelled,
+                "target_ip": target_ip,
+                "logs": logs,
+                "enriched_data": enriched_data,
+                "ai_report": ai_report,
+                "raw_scan_result": raw_scan_result,
+                "error": error_msg,
+                "red_team": red_team,
+                "cancelled": cancelled,
+            })
 
         try:
             # ============================================================
             # Phase 0: Build the Nmap flag string
             # ============================================================
-            custom_flags = self.custom_flags_var.get().strip()
+            custom_flags = scan_options["custom_flags"]
 
             if custom_flags:
                 dangerous_chars = [';', '|', '&', '$', '`', '(', ')', '{', '}', '<', '>', '\n', '\r']
@@ -1663,21 +1777,15 @@ class OmniScanGUI(ctk.CTk):
                     if ch in custom_flags:
                         error_msg = (f"Custom flags contain prohibited character '{ch}'. "
                                      "Shell metacharacters are not allowed for security reasons.")
-                        self.after(0, self._update_ui_with_results, {
-                            "success": False, "target_ip": target_ip, "logs": logs,
-                            "enriched_data": None, "ai_report": None,
-                            "raw_scan_result": None,
-                            "error": error_msg, "red_team": red_team
-                        })
+                        finish()
                         return
                 flags = custom_flags
                 add_log("[*] Custom flags override active — ignoring scan profile, "
                         "custom ports, and NSE selection.")
             else:
-                selected_profile = self.scan_profile_dropdown.get()
-                flags = self.scan_profiles.get(selected_profile, "-sS -sV -T4")
+                flags = self.scan_profiles.get(scan_options["profile"], "-sS -sV -T4")
 
-                custom_ports = self.port_entry.get().strip()
+                custom_ports = scan_options["ports"]
                 if custom_ports:
                     parts = flags.split()
                     cleaned = []
@@ -1694,7 +1802,7 @@ class OmniScanGUI(ctk.CTk):
                     flags = ' '.join(cleaned)
                     flags += f" -p {custom_ports}"
 
-                nse_category = self.nse_category_var.get()
+                nse_category = scan_options["nse_category"]
                 if nse_category and nse_category != "None":
                     parts = flags.split()
                     cleaned = []
@@ -1711,7 +1819,7 @@ class OmniScanGUI(ctk.CTk):
                     flags = ' '.join(cleaned)
                     flags += f" --script={nse_category}"
 
-            if self.pn_switch_var.get():
+            if scan_options["pn"]:
                 if "-Pn" not in flags.split():
                     flags += " -Pn"
 
@@ -1719,22 +1827,26 @@ class OmniScanGUI(ctk.CTk):
             # Phase 1: Nmap Scan
             # ============================================================
             add_log(f"[*] Initiating Nmap scan against {target_ip} with flags: {flags}")
+            timeout = scan_options.get("timeout", 0)
+            if timeout:
+                add_log(f"[*] Scan timeout set to {timeout} second(s).")
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             raw_scan_data = loop.run_until_complete(
-                self.scanner.run_scan_async(target_ip, flags)
+                self.scanner.run_scan_async(target_ip, flags, timeout=timeout)
             )
             raw_scan_result = getattr(self.scanner, "last_scan_result", None)
 
             if isinstance(raw_scan_data, dict) and "error" in raw_scan_data:
                 error_msg = raw_scan_data["error"]
                 add_log(f"\n[!] Scan Error: {error_msg}")
-                self.after(0, self._update_ui_with_results, {
-                    "success": False, "target_ip": target_ip, "logs": logs,
-                    "enriched_data": None, "ai_report": None,
-                    "raw_scan_result": raw_scan_result,
-                    "error": error_msg, "red_team": red_team
-                })
+                finish()
+                return
+
+            if self.scan_cancel_event.is_set():
+                cancelled = True
+                add_log("\n[!] Scan cancelled by user.")
+                finish()
                 return
 
             add_log("[+] Nmap scan complete. Parsing data...")
@@ -1744,6 +1856,13 @@ class OmniScanGUI(ctk.CTk):
             # ============================================================
             add_log("\n[*] Cross-referencing identified services with CIRCL database...")
             enriched_data = self.mapper.enrich_scan_results(raw_scan_data)
+
+            if self.scan_cancel_event.is_set():
+                cancelled = True
+                add_log("\n[!] Scan cancelled by user.")
+                finish()
+                return
+
             add_log("[+] CVE Mapping complete. Data forwarded to AI engine.")
 
             # ============================================================
@@ -1758,19 +1877,7 @@ class OmniScanGUI(ctk.CTk):
             error_msg = str(e)
             add_log(f"\n[!] Pipeline Error: {error_msg}")
 
-        # ================================================================
-        # Phase 4: Hand EVERYTHING back to the main thread in ONE callback
-        # ================================================================
-        self.after(0, self._update_ui_with_results, {
-            "success": error_msg is None,
-            "target_ip": target_ip,
-            "logs": logs,
-            "enriched_data": enriched_data,
-            "ai_report": ai_report,
-            "raw_scan_result": raw_scan_result,
-            "error": error_msg,
-            "red_team": red_team,
-        })
+        finish()
 
 if __name__ == "__main__":
     app = OmniScanGUI()
