@@ -53,6 +53,15 @@ class DatabaseManager:
                     last_updated TEXT NOT NULL
                 )
             ''')
+
+            # Table 3: Local OSV dependency-vulnerability caching
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS osv_cache (
+                    pkg_key TEXT PRIMARY KEY,
+                    vuln_data TEXT NOT NULL,
+                    last_updated TEXT NOT NULL
+                )
+            ''')
             conn.commit()
 
     # ==========================================
@@ -98,6 +107,40 @@ class DatabaseManager:
                 INSERT OR REPLACE INTO cve_cache (vendor_product, cve_data, last_updated)
                 VALUES (?, ?, ?)
             ''', (vendor_product, cve_json, timestamp))
+            conn.commit()
+
+    # ==========================================
+    # OSV CACHE METHODS
+    # ==========================================
+    def get_cached_osv(self, pkg_key: str):
+        """Retrieves cached OSV vulns for a package, ignoring stale entries.
+
+        `pkg_key` is the "ecosystem:name@version" string used by the dependency
+        scanner. A stale entry is treated as a miss so the caller re-queries
+        OSV.dev and refreshes the cache.
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                'SELECT vuln_data, last_updated FROM osv_cache WHERE pkg_key = ?',
+                (pkg_key,),
+            )
+            row = cursor.fetchone()
+            if row and self._is_cache_fresh(row[1]):
+                return json.loads(row[0])
+            return None
+
+    def save_osv_cache(self, pkg_key: str, vuln_data: list):
+        """Saves OSV.dev results to the local database."""
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        vuln_json = json.dumps(vuln_data)
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT OR REPLACE INTO osv_cache (pkg_key, vuln_data, last_updated)
+                VALUES (?, ?, ?)
+            ''', (pkg_key, vuln_json, timestamp))
             conn.commit()
 
     # ==========================================

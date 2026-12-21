@@ -55,10 +55,10 @@ class OmniScanner:
         # Structured dict of the most recent nmap result (python-nmap format)
         self.last_scan_result = {}
 
-    def _execute_scan(self, target: str, arguments: str) -> dict:
+    def _execute_scan(self, target: str, arguments: str, timeout: int = 0) -> dict:
         """Synchronous wrapper for nmap scanning execution."""
         try:
-            self.nm.scan(hosts=target, arguments=arguments)
+            self.nm.scan(hosts=target, arguments=arguments, timeout=timeout)
             # Capture the raw nmap console output for display in the UI.
             try:
                 self.last_nmap_output = self.nm.get_nmap_last_output()
@@ -79,14 +79,15 @@ class OmniScanner:
         except Exception as e:
             return {"error": f"Scan failed: {str(e)}"}
 
-    async def run_scan_async(self, target: str, flags: str) -> dict:
+    async def run_scan_async(self, target: str, flags: str, timeout: int = 0) -> dict:
         """Runs the scan in a background thread to prevent UI lockup."""
         loop = asyncio.get_event_loop()
         raw_result = await loop.run_in_executor(
             self.executor, 
             self._execute_scan, 
             target, 
-            flags
+            flags,
+            timeout
         )
         return self.parse_results(raw_result)
 
@@ -136,6 +137,7 @@ class OmniScanner:
                             "product": port_data.get("product"),
                             "version": port_data.get("version"),
                             "extrainfo": port_data.get("extrainfo"),
+                            "cpe": port_data.get("cpe", ""),
                             "nse_outputs": nse_outputs,
                             "vulnerabilities": []
                         })

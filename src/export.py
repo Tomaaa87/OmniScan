@@ -115,8 +115,88 @@ class PDFExportEngine:
         
         return cleaned
 
-    def generate_pdf(self, target_ip: str, ai_report: str, file_path: str = None) -> str:
-        """Generates the PDF and saves it to the specified path or auto-generates one."""
+    def _render_cve_findings(self, pdf, enriched_data, fonts):
+        """Renders a per-host, per-port CVE correlation table into the PDF.
+
+        Accepts the parsed/enriched scan structure (ip -> {os_match, ports[]})
+        produced by OmniScanner.parse_results() + CVEMapper.enrich_scan_results().
+        """
+        if not isinstance(enriched_data, dict):
+            return
+
+        hosts = []
+        for ip, host in enriched_data.items():
+            if not isinstance(host, dict):
+                continue
+            ports = [p for p in host.get("ports", []) if isinstance(p, dict)]
+            if ports:
+                hosts.append((ip, host.get("os_match", "Unknown OS"), ports))
+
+        if not hosts:
+            return
+
+        pdf.set_font(fonts["sans"], "B", 14)
+        pdf.set_text_color(30, 30, 30)
+        pdf.cell(200, 10, text="Enriched Findings (CVE Correlation)")
+        pdf.ln(10)
+
+        for ip, os_match, ports in hosts:
+            pdf.set_font(fonts["sans"], "B", 11)
+            pdf.set_text_color(0, 51, 102)
+            pdf.multi_cell(0, 6, text=f"{ip}   ({os_match})",
+                           new_x=XPos.LEFT, new_y=YPos.NEXT)
+
+            for port_info in ports:
+                port = port_info.get("port", "?")
+                proto = port_info.get("protocol", "")
+                service = port_info.get("service", "")
+                product = port_info.get("product", "")
+                version = port_info.get("version", "")
+                detail = f"{product} {version}".strip() if product else service
+
+                header = f"  {port}/{proto}  {detail}".rstrip()
+                if port_info.get("state"):
+                    header += f"  [{port_info['state']}]"
+
+                pdf.set_font(fonts["sans"], "", 10)
+                pdf.set_text_color(0, 0, 0)
+                pdf.multi_cell(0, 6, text=header, new_x=XPos.LEFT, new_y=YPos.NEXT)
+
+                vulns = port_info.get("vulnerabilities", [])
+                if not vulns:
+                    pdf.set_font(fonts["sans"], "I", 9)
+                    pdf.set_text_color(120, 120, 120)
+                    pdf.multi_cell(0, 5, text="      (no CVEs found)",
+                                   new_x=XPos.LEFT, new_y=YPos.NEXT)
+                    continue
+
+                for v in vulns:
+                    if not isinstance(v, dict):
+                        continue
+                    severity = str(v.get("severity") or "UNKNOWN").upper()
+                    score = v.get("cvss_score")
+                    score_str = f" [{score}]" if score is not None else ""
+                    cve_id = v.get("id", "?")
+                    summary = self._clean_text(str(v.get("summary", "")))
+                    if len(summary) > 200:
+                        summary = summary[:200] + "..."
+
+                    pdf.set_font(fonts["sans"], "B", 9)
+                    pdf.set_text_color(150, 20, 20)
+                    pdf.multi_cell(0, 5, text=f"      {severity}  {cve_id}{score_str}",
+                                   new_x=XPos.LEFT, new_y=YPos.NEXT)
+                    pdf.set_font(fonts["sans"], "", 9)
+                    pdf.set_text_color(60, 60, 60)
+                    pdf.multi_cell(0, 5, text=f"        {summary}",
+                                   new_x=XPos.LEFT, new_y=YPos.NEXT)
+        pdf.ln(4)
+
+    def generate_pdf(self, target_ip: str, ai_report: str, enriched_data=None, file_path=None) -> str:
+        """Generates the PDF and saves it to the specified path or auto-generates one.
+
+        When `enriched_data` (the CVE-correlated scan result) is supplied, a
+        per-host/per-port CVE findings table is rendered ahead of the AI report.
+        """
         import sys  # for stderr debug fallback
         
         def _log(msg):
@@ -169,7 +249,10 @@ class PDFExportEngine:
             pdf.set_text_color(100, 100, 100)
             pdf.cell(200, 8, text=f"Scan Timestamp: {scan_date}")
             pdf.ln(12)
-            
+
+            # Enriched CVE correlation table (hosts -> ports -> CVEs).
+            self._render_cve_findings(pdf, enriched_data, fonts)
+
             pdf.set_font(fonts["sans"], "B", 14)
             pdf.set_text_color(30, 30, 30)
             pdf.cell(200, 10, text="AI Root-Cause & Remediation Analysis")
